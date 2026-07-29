@@ -1,0 +1,12 @@
+[
+  {
+    "openId": "ou_xxxxxxxx",
+    "name": "示例HR",
+    "role": "hr"
+  },
+  {
+    "openId": "ou_yyyyyyyy",
+    "name": "示例面试官",
+    "role": "interviewer"
+  }
+]
