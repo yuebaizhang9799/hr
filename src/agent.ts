@@ -1,20 +1,45 @@
-import type { Actor, AgentReply } from "./domain.js";
+import { makeActor, type Actor, type AgentReply } from "./domain.js";
 import { runAgent } from "./llm-agent.js";
 import { parseCommand } from "./parser.js";
 import { JsonStore } from "./store.js";
 import { ToolExecutor } from "./tools.js";
 import { randomUUID } from "node:crypto";
 
+const AGENT_TIMEOUT_MS = 90_000;
+
+class AgentTimeoutError extends Error {}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new AgentTimeoutError(`处理超过 ${ms / 1000} 秒未完成`)), ms);
+    promise.then(
+      v => { clearTimeout(timer); resolve(v); },
+      e => { clearTimeout(timer); reject(e); }
+    );
+  });
+}
+
 export class InterviewAgent {
   constructor(private readonly store: JsonStore) {}
 
   async handle(actor: Actor, rawText: string): Promise<AgentReply> {
+    // 统一补齐 roles，兼容仅传 role 的旧入口
+    actor = makeActor(actor);
+
     // LLM Agent 模式（有 API 配置时）
     if (process.env.AI_API_BASE && process.env.AI_API_KEY) {
       try {
-        const text = await runAgent(actor, rawText, this.store);
+        const text = await withTimeout(runAgent(actor, rawText, this.store), AGENT_TIMEOUT_MS);
         return { ok: true, text, command: { intent: "unknown", reason: "" } };
       } catch (err) {
+        if (err instanceof AgentTimeoutError) {
+          console.error("[agent] LLM agent timeout:", err.message);
+          return {
+            ok: false,
+            text: "数据量较大，暂时没能在限定时间内统计完成，请稍后重试，或缩小查询范围（如指定职位/部门）。",
+            command: { intent: "unknown", reason: "timeout" }
+          };
+        }
         console.error("[agent] LLM agent error, falling back:", err);
       }
     }

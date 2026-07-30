@@ -58,10 +58,10 @@ function scheduleWeeklyBrief(store: JsonStore): void {
 }
 
 async function sendWeeklyBrief(store: JsonStore): Promise<void> {
-  // 查飞书招聘中处于面试阶段的候选人
-  let pipeline: Awaited<ReturnType<typeof listInterviewApplications>> = [];
+  // 查飞书招聘中处于面试阶段的候选人（数量较大时只有准确总数，没有明细，这里只需要总数）
+  let pipelineCount = 0;
   try {
-    pipeline = await listInterviewApplications();
+    pipelineCount = (await listInterviewApplications()).total;
   } catch (err) {
     console.warn("[reminder] 查招聘管道失败:", err);
   }
@@ -77,7 +77,7 @@ async function sendWeeklyBrief(store: JsonStore): Promise<void> {
     return;
   }
 
-  const count = pipeline.length;
+  const count = pipelineCount;
   const briefLines: string[] = [
     `本周需求预告`,
     count > 0

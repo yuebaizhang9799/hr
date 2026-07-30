@@ -6,7 +6,7 @@
 import { writeFile, readFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { getTenantToken } from "./hire.js";
-import type { ActorRole } from "../domain.js";
+import { normalizeRoles, primaryRole, type ActorRole } from "../domain.js";
 
 const BASE = "https://open.feishu.cn/open-apis";
 
@@ -30,7 +30,10 @@ function inferRole(jobTitle: string): ActorRole {
 export interface MemberRecord {
   openId: string;
   name: string;
+  /** 主展示角色（兼容旧字段） */
   role: ActorRole;
+  /** 一人可多角色；同步通讯录时默认单角色，手动配置可写多个 */
+  roles?: ActorRole[];
   jobTitle?: string;
   department?: string;
 }
@@ -73,10 +76,12 @@ async function listDepartmentMembers(departmentId: string): Promise<MemberRecord
     }>("/contact/v3/users", params);
 
     for (const u of data.items ?? []) {
+      const role = inferRole(u.job_title ?? "");
       results.push({
         openId: u.open_id,
         name: u.name,
-        role: inferRole(u.job_title ?? ""),
+        role,
+        roles: [role],
         jobTitle: u.job_title,
       });
     }
@@ -123,8 +128,15 @@ export async function syncMembers(departmentName?: string): Promise<{
       existingMap.set(m.openId, m);
       added++;
     } else {
-      // 仅更新姓名和职务，不覆盖手动设置的 role
-      existingMap.set(m.openId, { ...prev, name: m.name, jobTitle: m.jobTitle });
+      // 仅更新姓名和职务，不覆盖手动设置的 role / roles
+      const roles = normalizeRoles(prev.roles, prev.role);
+      existingMap.set(m.openId, {
+        ...prev,
+        name: m.name,
+        jobTitle: m.jobTitle,
+        roles,
+        role: primaryRole(roles)
+      });
       updated++;
     }
   }

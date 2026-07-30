@@ -6,6 +6,8 @@
 
 使用 Cursor 继续开发时，可直接执行 [`docs/CURSOR_BUILD_TASK.md`](docs/CURSOR_BUILD_TASK.md) 中的首轮任务。
 
+若要把约面协调之外的招聘能力（飞书招聘读写、数据洞察、日报播报）整合进同一个 Agent，先读 [`docs/UNIFIED_AGENT_ARCHITECTURE.md`](docs/UNIFIED_AGENT_ARCHITECTURE.md)，其中盘点了现有代码与产品文档的落差，并给出了跨领域的能力域划分和安全护栏设计。
+
 ## 产品边界
 
 - HR 始终负责候选人微信沟通和正式约面授权。

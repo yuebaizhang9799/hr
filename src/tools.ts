@@ -1,9 +1,11 @@
 import type { Actor, InterviewSlot } from "./domain.js";
+import { isAdmin } from "./domain.js";
 import { assertCanConfirm, assertHr, assertTransition } from "./state-machine.js";
 import { JsonStore } from "./store.js";
 import {
   searchTalent, listApplicationsByTalent, getApplication, transferStage,
   listJobs, listInterviewsByApplication, listInterviewApplications,
+  getTalentProfile, hireApplicationUrl, hireTalentUrl,
 } from "./adapters/hire.js";
 import {
   createCalendarEvent, updateCalendarEvent, deleteCalendarEvent,
@@ -15,6 +17,9 @@ export interface ToolResult {
   data?: unknown;
   error?: string;
 }
+
+/** 用于在 updateSlotAtomic 的 updater 里区分"业务上的正常拒绝"和真正的异常 */
+class NotScheduledError extends Error {}
 
 // OpenAI function calling 格式的工具定义
 export const TOOL_DEFINITIONS = [
@@ -30,7 +35,7 @@ export const TOOL_DEFINITIONS = [
     type: "function" as const,
     function: {
       name: "confirm_slots",
-      description: "面试官确认预留一个或多个场次（proposed → reserved）",
+      description: "面试官确认本周可约时间（建议中→可约），并在应用日历创建暂定占位、邀请面试官",
       parameters: {
         type: "object",
         properties: {
@@ -62,13 +67,13 @@ export const TOOL_DEFINITIONS = [
     type: "function" as const,
     function: {
       name: "lock_slot",
-      description: "HR 将场次临时锁定给某候选人，等候选人确认（reserved → locked）",
+      description: "HR 先占住某个可约时间（正与候选人微信确认中），防止其他 HR 抢同一时间；对外可说「先占住」",
       parameters: {
         type: "object",
         properties: {
           slotId: { type: "string", description: "场次 ID" },
           candidateName: { type: "string", description: "候选人姓名" },
-          minutes: { type: "number", description: "锁定时长（分钟），默认 10" }
+          minutes: { type: "number", description: "占住时长（分钟），默认 10" }
         },
         required: ["slotId", "candidateName"]
       }
@@ -78,12 +83,13 @@ export const TOOL_DEFINITIONS = [
     type: "function" as const,
     function: {
       name: "bind_candidate",
-      description: "HR 确认候选人同意该场次，正式绑定（locked → pending）",
+      description: "HR 确认候选人已同意该时间：绑定候选人与负责 HR（可约/占住中 → 候选人已确认待落单）。可选带上飞书招聘投递 ID",
       parameters: {
         type: "object",
         properties: {
           slotId: { type: "string", description: "场次 ID" },
-          candidateName: { type: "string", description: "候选人姓名" }
+          candidateName: { type: "string", description: "候选人姓名" },
+          applicationId: { type: "string", description: "飞书招聘投递 ID（建议先 search_candidate 拿到）" }
         },
         required: ["slotId", "candidateName"]
       }
@@ -93,11 +99,12 @@ export const TOOL_DEFINITIONS = [
     type: "function" as const,
     function: {
       name: "finalize_schedule",
-      description: "HR 将场次标记为正式约面（pending → scheduled）",
+      description: "HR 正式落单：写入正式日历、创建视频会议并标记已正式约面。默认不同步飞书招聘；仅当 syncHire=true 时才推进招聘阶段",
       parameters: {
         type: "object",
         properties: {
-          slotId: { type: "string", description: "场次 ID" }
+          slotId: { type: "string", description: "场次 ID" },
+          syncHire: { type: "boolean", description: "是否同步写入飞书招聘阶段，默认 false（安全）；仅对真实投递且明确要求时设为 true" }
         },
         required: ["slotId"]
       }
@@ -140,11 +147,11 @@ export const TOOL_DEFINITIONS = [
     type: "function" as const,
     function: {
       name: "search_candidate",
-      description: "在飞书招聘中按姓名搜索候选人，获取投递信息",
+      description: "在飞书招聘中按姓名搜索真实候选人，返回投递、阶段、学校摘要和投递详情链接。测试假名/「测试候选人」场景禁止调用本工具",
       parameters: {
         type: "object",
         properties: {
-          name: { type: "string", description: "候选人姓名" }
+          name: { type: "string", description: "候选人真实姓名" }
         },
         required: ["name"]
       }
@@ -153,8 +160,23 @@ export const TOOL_DEFINITIONS = [
   {
     type: "function" as const,
     function: {
+      name: "get_candidate_profile",
+      description: "查询飞书招聘中某位真实候选人的基本信息（学校、学历、工作年限、意向城市、人才/投递链接）。可用于回答年龄/学校等；若无生日则说明无法推算年龄",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "候选人姓名；与 talentId 二选一" },
+          talentId: { type: "string", description: "人才 ID；与 name 二选一" }
+        },
+        required: []
+      }
+    }
+  },
+  {
+    type: "function" as const,
+    function: {
       name: "update_candidate_stage",
-      description: "HR 推进候选人在飞书招聘中的投递阶段（如推进到面试、Offer、淘汰等）",
+      description: "HR 推进真实候选人在飞书招聘中的投递阶段（写生产数据，需谨慎）",
       parameters: {
         type: "object",
         properties: {
@@ -183,16 +205,28 @@ export const TOOL_DEFINITIONS = [
     type: "function" as const,
     function: {
       name: "list_jobs",
-      description: "查询当前在招的职位列表",
-      parameters: { type: "object", properties: {}, required: [] }
+      description: "查询当前在招的职位列表，可选按部门名称过滤",
+      parameters: {
+        type: "object",
+        properties: {
+          department: { type: "string", description: "部门名称关键词（如「创新业务」），不传则返回全部部门" }
+        },
+        required: []
+      }
     }
   },
   {
     type: "function" as const,
     function: {
       name: "list_interview_pipeline",
-      description: "查询当前在飞书招聘中处于面试阶段的候选人列表",
-      parameters: { type: "object", properties: {}, required: [] }
+      description: "查询当前在飞书招聘中处于面试阶段的候选人列表，可选按部门名称过滤",
+      parameters: {
+        type: "object",
+        properties: {
+          department: { type: "string", description: "部门名称关键词（如「创新业务」），不传则返回全部部门" }
+        },
+        required: []
+      }
     }
   },
   {
@@ -263,23 +297,35 @@ const STATUS_EMOJI: Record<string, string> = {
   scheduled: "📅", released: "❌", reschedule_requested: "🔄"
 };
 const STATUS_ZH: Record<string, string> = {
-  proposed: "待确认", reserved: "已预留", locked: "锁定中",
-  pending: "待正式约面", scheduled: "已正式约面",
-  released: "已释放", reschedule_requested: "申请改期中"
+  proposed: "建议中（待面试官确认）",
+  reserved: "可约",
+  locked: "正与候选人确认中",
+  pending: "候选人已确认，待落正式日程",
+  scheduled: "已正式约面",
+  released: "已释放",
+  reschedule_requested: "申请改期中"
 };
 
-function formatSlot(slot: InterviewSlot): string {
-  const time = new Date(slot.startsAt).toLocaleString("zh-CN", {
+function formatSlotTime(iso: string): string {
+  return new Date(iso).toLocaleString("zh-CN", {
     timeZone: "Asia/Shanghai", month: "numeric", day: "numeric",
     weekday: "short", hour: "2-digit", minute: "2-digit"
   });
+}
+
+function formatSlot(slot: InterviewSlot): string {
+  const time = formatSlotTime(slot.startsAt);
   const emoji = STATUS_EMOJI[slot.status] ?? "•";
   const statusZh = STATUS_ZH[slot.status] ?? slot.status;
-  const extra = [
+  const parts = [
+    `${emoji} ${time} · ${slot.interviewerName}`,
+    `状态：${statusZh}`,
     slot.candidateName ? `候选人：${slot.candidateName}` : "",
-    slot.ownerHrName ? `负责HR：${slot.ownerHrName}` : ""
-  ].filter(Boolean).join("，");
-  return `${emoji} ${slot.id} · ${slot.interviewerName} · ${time}\n   状态：${statusZh}${extra ? `，${extra}` : ""}`;
+    slot.ownerHrName ? `负责HR：${slot.ownerHrName}` : "",
+    slot.meetingUrl ? `会议：${slot.meetingUrl}` : "",
+    `编号：${slot.id}`
+  ].filter(Boolean);
+  return parts.join("\n   ");
 }
 
 export class ToolExecutor {
@@ -295,19 +341,20 @@ export class ToolExecutor {
         case "confirm_slots":          return await this.confirmSlots(args.slotIds as string[]);
         case "release_slot":           return await this.releaseSlot(args.slotId as string);
         case "lock_slot":              return await this.lockSlot(args.slotId as string, args.candidateName as string, (args.minutes as number) ?? 10);
-        case "bind_candidate":         return await this.bindCandidate(args.slotId as string, args.candidateName as string);
-        case "finalize_schedule":      return await this.finalizeSchedule(args.slotId as string);
+        case "bind_candidate":         return await this.bindCandidate(args.slotId as string, args.candidateName as string, args.applicationId as string | undefined);
         case "request_reschedule":     return await this.requestReschedule(args.slotId as string, args.requestedTime as string | undefined);
         case "add_slot":               return await this.addSlot(args);
         case "search_candidate":       return await this.searchCandidate(args.name as string);
+        case "get_candidate_profile":  return await this.getCandidateProfile(args.name as string | undefined, args.talentId as string | undefined);
         case "update_candidate_stage": return await this.updateCandidateStage(args.applicationId as string, args.targetStage as string);
         case "list_hire_interviews":   return await this.listHireInterviews(args.applicationId as string);
-        case "list_jobs":              return await this.listJobs();
-        case "list_interview_pipeline":return await this.listInterviewPipeline();
+        case "list_jobs":              return await this.listJobs(args.department as string | undefined);
+        case "list_interview_pipeline":return await this.listInterviewPipeline(args.department as string | undefined);
         case "check_availability":     return await this.checkAvailability(args.interviewerOpenId as string, args.timeMin as string, args.timeMax as string);
         case "create_calendar_event":  return await this.createCalendarEvent(args.slotId as string, args.status as "tentative" | "confirmed");
         case "create_video_meeting":   return await this.createVideoMeeting(args.slotId as string);
         case "list_rooms":             return await this.listRooms(args.slotId as string);
+        case "finalize_schedule":      return await this.finalizeSchedule(args.slotId as string, args.syncHire === true);
         default: return { ok: false, error: "未知工具" };
       }
     } catch (err) {
@@ -328,84 +375,286 @@ export class ToolExecutor {
   }
 
   private async confirmSlots(slotIds: string[]): Promise<ToolResult> {
-    const confirmed: string[] = [];
+    const lines: string[] = [];
     for (const id of slotIds) {
-      const slot = await this.requireSlot(id);
-      assertCanConfirm(this.actor, slot);
-      assertTransition(slot, "reserved");
-      await this.store.updateSlot({ ...slot, status: "reserved", updatedAt: new Date().toISOString() });
-      confirmed.push(id);
+      const slot = await this.store.updateSlotAtomic(id, (current) => {
+        assertCanConfirm(this.actor, current);
+        assertTransition(current, "reserved");
+        return { ...current, status: "reserved", updatedAt: new Date().toISOString() };
+      });
+
+      const time = formatSlotTime(slot.startsAt);
+      let calendarNote = "";
+      try {
+        const calendarId = await getPrimaryCalendarId();
+        if (slot.calendarEventId) {
+          await updateCalendarEvent(calendarId, slot.calendarEventId, {
+            summary: `【暂定】面试预留 · ${slot.interviewerName}`,
+            status: "tentative"
+          });
+          calendarNote = "日历暂定占位已更新";
+        } else {
+          const event = await createCalendarEvent({
+            calendarId,
+            summary: `【暂定】面试预留 · ${slot.interviewerName}`,
+            description: `约面群可约时间（暂定占位，尚未绑定候选人）\n场次编号：${slot.id}`,
+            startTime: slot.startsAt,
+            endTime: slot.endsAt,
+            status: "tentative",
+            attendeeOpenIds: [slot.interviewerId],
+          });
+          await this.store.updateSlotAtomic(id, (current) => ({
+            ...current,
+            calendarEventId: event.eventId,
+            updatedAt: new Date().toISOString()
+          }));
+          calendarNote = "已在应用日历创建暂定占位并邀请面试官";
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "日历写入失败";
+        console.error(`[tools] confirm_slots 日历暂定失败 ${id}:`, msg);
+        calendarNote = `本地已记为可约，但日历暂定占位失败：${msg}`;
+      }
+
+      lines.push(`✅ ${time}（${slot.interviewerName}）已记入本周可约\n   ${calendarNote}`);
     }
-    return { ok: true, data: `已确认预留：${confirmed.join("、")}` };
+    return { ok: true, data: lines.join("\n\n") };
   }
 
   private async releaseSlot(slotId: string): Promise<ToolResult> {
-    const slot = await this.requireSlot(slotId);
-    if (this.actor.role !== "admin" && this.actor.id !== slot.interviewerId && this.actor.id !== slot.ownerHrId) {
-      throw new Error(`只有面试官或负责HR可以释放 ${slotId}`);
+    const before = await this.requireSlot(slotId);
+    await this.store.updateSlotAtomic(slotId, (slot) => {
+      if (!isAdmin(this.actor) && this.actor.id !== slot.interviewerId && this.actor.id !== slot.ownerHrId) {
+        throw new Error(`只有面试官或负责HR可以释放该场次`);
+      }
+      assertTransition(slot, "released");
+      return {
+        ...slot,
+        status: "released",
+        calendarEventId: undefined,
+        meetingId: undefined,
+        meetingUrl: undefined,
+        updatedAt: new Date().toISOString()
+      };
+    });
+
+    if (before.calendarEventId) {
+      try {
+        const calendarId = await getPrimaryCalendarId();
+        await deleteCalendarEvent(calendarId, before.calendarEventId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "删除失败";
+        console.error(`[tools] release_slot 删除日历失败 ${slotId}:`, msg);
+        return {
+          ok: true,
+          data: `${formatSlotTime(before.startsAt)} 已从可约池释放；日历事件删除失败：${msg}（请手动取消）`
+        };
+      }
     }
-    assertTransition(slot, "released");
-    await this.store.updateSlot({ ...slot, status: "released", updatedAt: new Date().toISOString() });
-    return { ok: true, data: `已释放 ${slotId}` };
+    return { ok: true, data: `${formatSlotTime(before.startsAt)}（${before.interviewerName}）已释放，不再用于约面` };
   }
 
   private async lockSlot(slotId: string, candidateName: string, minutes: number): Promise<ToolResult> {
     assertHr(this.actor);
-    const slot = await this.requireSlot(slotId);
-    assertTransition(slot, "locked");
-    await this.store.updateSlot({
-      ...slot,
-      status: "locked",
-      candidateName,
-      ownerHrId: this.actor.id,
-      ownerHrName: this.actor.name,
-      lockedUntil: new Date(Date.now() + minutes * 60_000).toISOString(),
-      updatedAt: new Date().toISOString()
+    // updateSlotAtomic 保证"读取最新场次状态 → 校验可转换 → 写入锁定"在同一次独占访问里完成，
+    // 两个 HR 同时锁定同一场次时，后进入的一方会读到前一方刚写入的 locked 状态而校验失败，
+    // 不会出现两边都返回"锁定成功"、互相覆盖的情况。
+    const slot = await this.store.updateSlotAtomic(slotId, (current) => {
+      assertTransition(current, "locked");
+      return {
+        ...current,
+        status: "locked",
+        candidateName,
+        ownerHrId: this.actor.id,
+        ownerHrName: this.actor.name,
+        lockedUntil: new Date(Date.now() + minutes * 60_000).toISOString(),
+        updatedAt: new Date().toISOString()
+      };
     });
-    return { ok: true, data: `${slotId} 已为 ${candidateName} 锁定 ${minutes} 分钟` };
+    return {
+      ok: true,
+      data: `${formatSlotTime(slot.startsAt)} 已先占住给 ${candidateName}（${minutes} 分钟内有效）。候选人确认后请说「${candidateName}确认该时间」完成绑定。`
+    };
   }
 
-  private async bindCandidate(slotId: string, candidateName: string): Promise<ToolResult> {
+  private async bindCandidate(slotId: string, candidateName: string, applicationId?: string): Promise<ToolResult> {
     assertHr(this.actor);
-    const slot = await this.requireSlot(slotId);
-    if (slot.ownerHrId && slot.ownerHrId !== this.actor.id && this.actor.role !== "admin") {
-      throw new Error(`${slotId} 已由 ${slot.ownerHrName ?? "其他HR"} 锁定`);
-    }
-    assertTransition(slot, "pending");
-    await this.store.updateSlot({
-      ...slot,
-      status: "pending",
-      candidateName,
-      ownerHrId: this.actor.id,
-      ownerHrName: this.actor.name,
-      lockedUntil: undefined,
-      updatedAt: new Date().toISOString()
+    const slot = await this.store.updateSlotAtomic(slotId, (current) => {
+      if (current.ownerHrId && current.ownerHrId !== this.actor.id && !isAdmin(this.actor)) {
+        throw new Error(`该时间已由 ${current.ownerHrName ?? "其他HR"} 占用`);
+      }
+      assertTransition(current, "pending");
+      return {
+        ...current,
+        status: "pending",
+        candidateName,
+        applicationId: applicationId ?? current.applicationId,
+        ownerHrId: this.actor.id,
+        ownerHrName: this.actor.name,
+        lockedUntil: undefined,
+        updatedAt: new Date().toISOString()
+      };
     });
-    return { ok: true, data: `${slotId} 已绑定候选人 ${candidateName}，待正式约面。` };
+    const appHint = slot.applicationId
+      ? `已关联投递 ${slot.applicationId}`
+      : "尚未关联飞书招聘投递 ID（正式落单时将跳过招聘写入；建议先搜索候选人补上）";
+    return {
+      ok: true,
+      data: `${candidateName} 已确认 ${formatSlotTime(slot.startsAt)}（面试官 ${slot.interviewerName}）。\n${appHint}\n下一步：发送「正式约面 ${slot.id}」写入日历、会议和招聘。`
+    };
   }
 
-  private async finalizeSchedule(slotId: string): Promise<ToolResult> {
+  private async finalizeSchedule(slotId: string, syncHire = false): Promise<ToolResult> {
     assertHr(this.actor);
     const slot = await this.requireSlot(slotId);
-    if (slot.ownerHrId !== this.actor.id && this.actor.role !== "admin") {
+    if (slot.ownerHrId !== this.actor.id && !isAdmin(this.actor)) {
       throw new Error(`只有负责HR ${slot.ownerHrName ?? ""} 可以确认正式约面`);
     }
     assertTransition(slot, "scheduled");
-    await this.store.updateSlot({ ...slot, status: "scheduled", updatedAt: new Date().toISOString() });
-    return { ok: true, data: `${slotId} 已标记为正式约面。MVP 阶段请HR手动在飞书招聘中创建正式面试。` };
+
+    const steps: string[] = [];
+    const warnings: string[] = [];
+    let calendarEventId = slot.calendarEventId;
+    let meetingId = slot.meetingId;
+    let meetingUrl = slot.meetingUrl;
+
+    const scopeBits = [slot.scope, slot.round].filter(Boolean).join(" · ");
+    const summary = `面试：${slot.candidateName ?? "候选人"} × ${slot.interviewerName}${scopeBits ? `（${scopeBits}）` : ""}`;
+
+    // 1) 日历正式 —— 失败则整单不落 scheduled
+    try {
+      const calendarId = await getPrimaryCalendarId();
+      const description = [
+        `候选人：${slot.candidateName ?? "待定"}`,
+        `面试官：${slot.interviewerName}`,
+        `负责HR：${slot.ownerHrName ?? this.actor.name}`,
+        slot.applicationId ? `投递ID：${slot.applicationId}` : "",
+        `场次编号：${slot.id}`
+      ].filter(Boolean).join("\n");
+
+      if (calendarEventId) {
+        await updateCalendarEvent(calendarId, calendarEventId, {
+          summary,
+          status: "confirmed",
+          description
+        });
+        steps.push("日历已从暂定改为正式，并邀请面试官");
+      } else {
+        const event = await createCalendarEvent({
+          calendarId,
+          summary,
+          description,
+          startTime: slot.startsAt,
+          endTime: slot.endsAt,
+          status: "confirmed",
+          attendeeOpenIds: [slot.interviewerId, this.actor.id].filter((v, i, a) => a.indexOf(v) === i),
+        });
+        calendarEventId = event.eventId;
+        steps.push("已创建正式日历事件并邀请面试官/HR");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "日历写入失败";
+      console.error(`[tools] finalize_schedule 日历失败 ${slotId}:`, msg);
+      return {
+        ok: false,
+        error: `正式约面未完成：卡在日历写入（${msg}）。场次仍为「候选人已确认，待落正式日程」，修好后请重试「正式约面」。`
+      };
+    }
+
+    // 2) 视频会议 —— 失败降级告警，不阻断
+    if (slot.interviewType !== "onsite") {
+      try {
+        if (!meetingUrl) {
+          const meeting = await createMeeting(
+            summary,
+            slot.startsAt,
+            slot.endsAt,
+            slot.interviewerId
+          );
+          meetingId = meeting.meetingId;
+          meetingUrl = meeting.joinUrl;
+        }
+        steps.push(`视频会议已就绪：${meetingUrl}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "会议创建失败";
+        console.error(`[tools] finalize_schedule 会议失败 ${slotId}:`, msg);
+        warnings.push(`视频会议创建失败：${msg}（日历已正式，请手动补会议链接）`);
+      }
+    }
+
+    // 3) 飞书招聘 —— 仅 syncHire=true 且有 applicationId 时才写生产数据
+    if (syncHire && slot.applicationId) {
+      try {
+        const app = await getApplication(slot.applicationId);
+        if (app.stageType === 4) {
+          steps.push(`飞书招聘投递已在面试阶段（${app.stageName || "面试"}），未重复推进`);
+        } else {
+          const target = slot.round ?? "初试";
+          const { stageName } = await transferStage(slot.applicationId, target);
+          steps.push(`飞书招聘已推进到「${stageName}」`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "招聘写入失败";
+        console.error(`[tools] finalize_schedule 招聘失败 ${slotId}:`, msg);
+        warnings.push(`飞书招聘更新失败：${msg}（请HR在招聘后台手动核对）`);
+      }
+    } else if (syncHire && !slot.applicationId) {
+      warnings.push("已要求同步招聘，但未关联投递ID，已跳过");
+    } else {
+      steps.push("未同步飞书招聘（默认安全模式；需同步时请明确说「同步招聘」）");
+    }
+
+    await this.store.updateSlotAtomic(slotId, (current) => {
+      if (current.ownerHrId !== this.actor.id && !isAdmin(this.actor)) {
+        throw new Error(`只有负责HR ${current.ownerHrName ?? ""} 可以确认正式约面`);
+      }
+      assertTransition(current, "scheduled");
+      return {
+        ...current,
+        status: "scheduled",
+        calendarEventId,
+        meetingId,
+        meetingUrl,
+        updatedAt: new Date().toISOString()
+      };
+    });
+
+    const time = formatSlotTime(slot.startsAt);
+    const body = [
+      `已正式约面`,
+      `时间：${time}`,
+      `候选人：${slot.candidateName ?? "待定"}`,
+      `面试官：${slot.interviewerName}`,
+      `负责HR：${slot.ownerHrName ?? this.actor.name}`,
+      meetingUrl ? `入会链接：${meetingUrl}` : "",
+      "",
+      "完成步骤：",
+      ...steps.map(s => `• ${s}`),
+      ...(warnings.length ? ["", "需关注：", ...warnings.map(w => `• ${w}`)] : [])
+    ].filter(line => line !== undefined).join("\n");
+
+    return { ok: true, data: body };
   }
 
   private async requestReschedule(slotId: string, requestedTime?: string): Promise<ToolResult> {
-    const slot = await this.requireSlot(slotId);
-    if (slot.status !== "scheduled") {
-      return { ok: false, error: `${slotId} 尚未正式约面，无需申请改期。如需调整请先释放后重新创建场次。` };
+    let ownerHrName: string | undefined;
+    try {
+      const updated = await this.store.updateSlotAtomic(slotId, (slot) => {
+        if (slot.status !== "scheduled") {
+          throw new NotScheduledError(`${slotId} 尚未正式约面，无需申请改期。如需调整请先释放后重新创建场次。`);
+        }
+        assertTransition(slot, "reschedule_requested");
+        return { ...slot, status: "reschedule_requested", updatedAt: new Date().toISOString() };
+      });
+      ownerHrName = updated.ownerHrName;
+    } catch (err) {
+      if (err instanceof NotScheduledError) return { ok: false, error: err.message };
+      throw err;
     }
-    assertTransition(slot, "reschedule_requested");
-    await this.store.updateSlot({ ...slot, status: "reschedule_requested", updatedAt: new Date().toISOString() });
     const timeHint = requestedTime ? `，希望改到：${requestedTime}` : "";
     return {
       ok: true,
-      data: `${slotId} 已登记改期申请${timeHint}。负责HR：${slot.ownerHrName ?? "待确认"}，请HR与候选人确认后操作。`
+      data: `${slotId} 已登记改期申请${timeHint}。负责HR：${ownerHrName ?? "待确认"}，请HR与候选人确认后操作。`
     };
   }
 
@@ -416,8 +665,7 @@ export class ToolExecutor {
       startsAt: string; endsAt: string; scope?: string;
       interviewType?: "online" | "onsite"; round?: string;
     };
-    const id = await this.store.nextSlotId();
-    const slot: InterviewSlot = {
+    const slot = await this.store.addSlotWithNextId((id) => ({
       id,
       interviewerId: this.actor.id,
       interviewerName: this.actor.name,
@@ -429,13 +677,12 @@ export class ToolExecutor {
       round,
       chatId: this.actor.chatId,
       updatedAt: new Date().toISOString(),
-    };
-    await this.store.addSlot(slot);
+    }));
     const time = new Date(startsAt).toLocaleString("zh-CN", {
       timeZone: "Asia/Shanghai", month: "numeric", day: "numeric",
       weekday: "short", hour: "2-digit", minute: "2-digit"
     });
-    return { ok: true, data: `已创建场次 ${id}（${time}），请发「确认 ${id}」完成预留` };
+    return { ok: true, data: `已创建场次 ${slot.id}（${time}），请发「确认 ${slot.id}」完成预留` };
   }
 
   // ── 飞书招聘相关 ───────────────────────────────────────────────────────
@@ -445,16 +692,83 @@ export class ToolExecutor {
     if (talents.length === 0) return { ok: false, error: `飞书招聘中未找到候选人「${name}」，请确认姓名是否正确` };
 
     const results: string[] = [];
+    let totalApps = 0;
     for (const talent of talents.slice(0, 5)) {
+      let schoolHint = "";
+      try {
+        const profile = await getTalentProfile(talent.id);
+        const topEdu = profile.educations[0];
+        if (topEdu?.school) schoolHint = `${topEdu.degree} · ${topEdu.school}${topEdu.major ? ` · ${topEdu.major}` : ""}`;
+      } catch {
+        // 详情失败不影响投递列表
+      }
+
       const apps = await listApplicationsByTalent(talent.id);
-      const activeApps = apps.filter(a => a.stageType !== 7 && a.stageType !== 8); // 排除已入职/其他
-      for (const app of activeApps.slice(0, 3)) {
-        results.push(`${talent.name}（talent:${talent.id}）\n  投递ID：${app.id}\n  当前阶段：${app.stageName}`);
+      totalApps += apps.length;
+      const header = [
+        `${talent.name}`,
+        schoolHint ? `学历：${schoolHint}` : "",
+        `人才链接：${hireTalentUrl(talent.id)}`
+      ].filter(Boolean).join("\n  ");
+
+      if (apps.length === 0) {
+        results.push(`${header}\n  （暂无投递）`);
+        continue;
+      }
+      for (const app of apps.slice(0, 5)) {
+        const stageHint = app.stageType === 7 ? "（已入职）" : "";
+        results.push(
+          `${header}\n  职位：${app.jobTitle || "未知职位"}\n  阶段：${app.stageName || "未知"}${stageHint}\n  投递ID：${app.id}\n  投递链接：${hireApplicationUrl(app.id)}`
+        );
       }
     }
-    return results.length > 0
-      ? { ok: true, data: results.join("\n\n") }
-      : { ok: false, error: `找到人才「${name}」但暂无活跃投递记录` };
+    if (results.length > 0) return { ok: true, data: results.join("\n\n") };
+    if (totalApps === 0) {
+      return { ok: false, error: `找到人才「${name}」，但该人才下没有任何投递记录（可能尚未创建投递）` };
+    }
+    return { ok: false, error: `找到人才「${name}」，投递详情拉取失败，请稍后重试` };
+  }
+
+  private async getCandidateProfile(name?: string, talentId?: string): Promise<ToolResult> {
+    let id = talentId?.trim() || "";
+    let displayName = name?.trim() || "";
+    if (!id) {
+      if (!displayName) return { ok: false, error: "请提供候选人姓名或人才 ID" };
+      const talents = await searchTalent(displayName);
+      if (talents.length === 0) return { ok: false, error: `飞书招聘中未找到「${displayName}」` };
+      if (talents.length > 1) {
+        return {
+          ok: true,
+          data: `搜到多位同名人才，请指定是哪一位：\n` + talents.map(t => `• ${t.name}（人才ID：${t.id}）`).join("\n")
+        };
+      }
+      id = talents[0].id;
+      displayName = talents[0].name;
+    }
+
+    const profile = await getTalentProfile(id);
+    const apps = await listApplicationsByTalent(id);
+    const eduLines = profile.educations.length
+      ? profile.educations.slice(0, 3).map(e => `• ${e.degree} · ${e.school}${e.major ? ` · ${e.major}` : ""}${e.period ? `（${e.period}）` : ""}`).join("\n")
+      : "• 未填写学历";
+    const appLines = apps.length
+      ? apps.slice(0, 5).map(a => `• ${a.jobTitle || "未知职位"} · ${a.stageName || "未知阶段"}\n  投递ID：${a.id}\n  链接：${hireApplicationUrl(a.id)}`).join("\n")
+      : "• 暂无投递";
+
+    const text = [
+      `候选人：${profile.name || displayName || id}`,
+      `工作年限：${profile.experienceYears != null ? `${profile.experienceYears} 年` : "未填写"}`,
+      `意向城市：${profile.preferredCities.length ? profile.preferredCities.join("、") : "未填写"}`,
+      `年龄：飞书人才档案未返回生日，无法推算`,
+      `学历：`,
+      eduLines,
+      `人才详情：${profile.talentUrl}`,
+      `投递：`,
+      appLines,
+      `（群内默认不展示完整手机/邮箱；如需请到飞书招聘详情页查看）`
+    ].join("\n");
+
+    return { ok: true, data: text };
   }
 
   private async updateCandidateStage(applicationId: string, targetStage: string): Promise<ToolResult> {
@@ -471,7 +785,10 @@ export class ToolExecutor {
     const slots = await this.store.listSlots();
     const linked = slots.find(s => s.applicationId === applicationId);
     if (linked) {
-      await this.store.updateSlot({ ...linked, updatedAt: new Date().toISOString() });
+      await this.store.updateSlotAtomic(linked.id, (current) => ({
+        ...current,
+        updatedAt: new Date().toISOString()
+      }));
     }
 
     return {
@@ -490,18 +807,32 @@ export class ToolExecutor {
     return { ok: true, data: lines.join("\n") };
   }
 
-  private async listJobs(): Promise<ToolResult> {
-    const jobs = await listJobs();
-    if (jobs.length === 0) return { ok: true, data: "当前暂无在招职位" };
-    return { ok: true, data: jobs.map(j => `${j.title}（${j.status}）`).join("\n") };
+  private async listJobs(department?: string): Promise<ToolResult> {
+    const jobs = await listJobs(department);
+    if (jobs.length === 0) {
+      return { ok: true, data: department ? `未找到部门「${department}」下的在招职位` : "当前暂无在招职位" };
+    }
+    return { ok: true, data: jobs.map(j => `${j.title}（${j.departmentName || "未知部门"} · ${j.status}）`).join("\n") };
   }
 
-  private async listInterviewPipeline(): Promise<ToolResult> {
-    const apps = await listInterviewApplications();
-    if (apps.length === 0) return { ok: true, data: "当前飞书招聘中暂无处于面试阶段的候选人" };
+  private async listInterviewPipeline(department?: string): Promise<ToolResult> {
+    const { total, apps, truncated } = await listInterviewApplications(department);
+    if (total === 0) {
+      return {
+        ok: true,
+        data: department ? `部门「${department}」下暂无处于面试阶段的候选人` : "当前飞书招聘中暂无处于面试阶段的候选人"
+      };
+    }
+    const scope = department ? `部门「${department}」` : "";
+    if (truncated) {
+      return {
+        ok: true,
+        data: `${scope}面试阶段候选人共 ${total} 位（数量较多，未逐条列出姓名；如需按具体职位查看，可缩小范围重新提问）`
+      };
+    }
     return {
       ok: true,
-      data: `面试阶段候选人共 ${apps.length} 位：\n` + apps.map(a => `${a.talentName || a.talentId} · ${a.stageName}`).join("\n")
+      data: `${scope}面试阶段候选人共 ${total} 位：\n` + apps.map(a => `${a.talentName || a.talentId} · ${a.departmentName || "未知部门"} · ${a.stageName}`).join("\n")
     };
   }
 
@@ -537,7 +868,11 @@ export class ToolExecutor {
       attendeeOpenIds: [slot.interviewerId],
     });
 
-    await this.store.updateSlot({ ...slot, calendarEventId: event.eventId, updatedAt: new Date().toISOString() });
+    await this.store.updateSlotAtomic(slotId, (current) => ({
+      ...current,
+      calendarEventId: event.eventId,
+      updatedAt: new Date().toISOString()
+    }));
     return { ok: true, data: `日历事件已创建（${status === "confirmed" ? "正式" : "暂定"}）：${event.summary}` };
   }
 
@@ -546,7 +881,12 @@ export class ToolExecutor {
     const slot = await this.requireSlot(slotId);
     const topic = `面试：${slot.candidateName ?? "待定"} × ${slot.interviewerName}`;
     const meeting = await createMeeting(topic, slot.startsAt, slot.endsAt, slot.interviewerId);
-    await this.store.updateSlot({ ...slot, meetingId: meeting.meetingId, updatedAt: new Date().toISOString() });
+    await this.store.updateSlotAtomic(slotId, (current) => ({
+      ...current,
+      meetingId: meeting.meetingId,
+      meetingUrl: meeting.joinUrl,
+      updatedAt: new Date().toISOString()
+    }));
     return { ok: true, data: `视频会议已创建\n入会链接：${meeting.joinUrl}` };
   }
 

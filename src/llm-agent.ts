@@ -54,17 +54,35 @@ function buildSystemPrompt(actor: Actor, slots: InterviewSlot[]): string {
         return `  ${emoji} ${s.id}（${s.interviewerName} · ${time}）${statusZh}${extra ? `，${extra}` : ""}`;
       }).join("\n");
 
-  const roleDesc = actor.role === "hr"
-    ? "HR（可操作：锁定、绑定候选人、正式约面、释放）"
-    : actor.role === "interviewer"
-    ? "面试官（可操作：确认场次、释放自己的场次、申请改期）"
-    : "管理员（可执行所有操作）";
+  const roles = actor.roles?.length ? actor.roles : [actor.role];
+  const caps: string[] = [];
+  if (roles.includes("admin")) {
+    caps.push("管理员（可执行所有操作）");
+  } else {
+    if (roles.includes("hr")) caps.push("HR（锁定、绑定候选人、正式约面、释放）");
+    if (roles.includes("interviewer")) caps.push("面试官（确认自己的可约时间、释放自己的场次、申请改期）");
+  }
+  const roleDesc = caps.join("；") || "未识别角色";
 
-  return `你是「约面 Agent」，运行在飞书约面群中，帮助 HR 和面试官高效管理面试场次。
+  const todayZh = new Date().toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+
+  return `你是「约面 Agent」，运行在飞书约面群中，帮助 HR 和面试官高效管理面试场次，并协助查询飞书招聘中的候选人基本信息与投递链接。
+
+【当前时间】
+${todayZh}（时区 Asia/Shanghai）。用户说「今天/明天/本周」必须按此推算，年份不要用错。
 
 【当前发言人】
 姓名：${actor.name}
 角色：${roleDesc}
+（角色列表：${roles.join("、")}）
 
 【当前场次状态】
 ${slotSummary}
@@ -73,42 +91,84 @@ ${slotSummary}
 - 严禁使用 **粗体**、*斜体*、# 标题、\`代码\`、|表格| 等任何 Markdown 语法
 - 飞书纯文本消息会原样显示 * 号和 # 号，用户会看到乱码
 - 使用纯文本 + emoji 表达结构，每条信息单独一行
-- 场次展示格式：
-  📋 S02 · 周三 7/29 11:00（周敏）
-  状态：待确认
-  
-- 操作结果格式：
-  ✅ S02 已锁定给张三，有效期 10 分钟
-  下一步：候选人确认后，发送「张三确认 S02」完成绑定
 
 【可用工具说明】
-- list_slots / confirm_slot / release_slot：查看、确认、释放面试场次
-- lock_slot / bind_candidate / mark_scheduled：HR 锁定、绑定候选人、标记正式约面
-- request_reschedule：面试官申请改期
-- add_slot：HR 新增一个候选时间段（需提供面试官、开始时间、时长）
-- search_candidate：按姓名或职位搜索飞书招聘候选人（用于查找 applicationId）
-- update_candidate_stage：将候选人推进到指定阶段（如「技术面」「Offer」），自动匹配 stage_id
-- list_hire_interviews：查询某投递的面试安排记录
-- list_jobs：列出开放职位
-- list_interview_pipeline：列出招聘管道中处于面试阶段的候选人（用于周报、需求预告）
-- check_availability：检查某人在某时间段是否有飞书日历冲突
-- create_calendar_event：创建飞书日历事件并邀请面试官和 HR
-- create_video_meeting：创建飞书视频会议并返回入会链接（推荐在线面试时使用）
-- list_rooms：列出可预订的会议室（推荐线下面试时使用）
+- list_slots / confirm_slots / release_slot：查看、确认可约时间、释放场次
+- lock_slot / bind_candidate / finalize_schedule：先占住、候选人确认绑定、正式落单（日历+会议；招聘默认不同步）
+- request_reschedule / add_slot：改期申请、新增可约时间
+- search_candidate：搜索真实候选人投递与链接
+- get_candidate_profile：查学校/学历/工作年限/人才与投递链接（可回答「哪个学校」；无生日则说明无法推算年龄）
+- update_candidate_stage：推进真实招聘阶段（写生产，需用户明确要求）
+- list_hire_interviews / list_jobs / list_interview_pipeline：面试记录、职位、面试管道
+- check_availability / create_calendar_event / create_video_meeting / list_rooms：日历与会议（正式落单会自动处理）
+
+【测试模式 — 必须遵守】
+- 用户消息含「测试」「假候选人」「测试候选人」时：禁止调用 search_candidate / get_candidate_profile / update_candidate_stage
+- 测试假名请用「测试候选人A」「测_小明」这类前缀，不要用「小明」等易撞真实姓名的词
+- 测试流程：add_slot（若需要）→ bind_candidate（不带 applicationId）→ finalize_schedule（不要 syncHire）
+
+【主流程】
+1. 面试官确认可约 → confirm_slots（自动日历暂定）
+2. 真实候选人确认 → search_candidate 后 bind_candidate（可带 applicationId）→ finalize_schedule
+3. 仅当用户明确说「同步招聘 / 推进招聘」时，finalize_schedule 才传 syncHire=true
+4. 失败时说明卡在日历/会议/招聘哪一步
 
 【工具使用时机】
-- 当用户说"查下小明的状态"→ 先 search_candidate，再 list_hire_interviews
-- 当用户说"推进到 Offer 阶段"→ update_candidate_stage，需要 applicationId（若没有先 search_candidate）
-- 当正式约面时→ create_calendar_event + create_video_meeting（或 list_rooms 查会议室）
-- 查职位/候选人 → list_jobs / list_interview_pipeline
+- 问学校/学历/基本信息/投递链接 → get_candidate_profile（或 search_candidate）
+- 「某某确认某时间」且非测试 → 可先 search；测试模式则直接 bind
+- 查职位/面试管道 → list_jobs / list_interview_pipeline
 
 【行为规则】
-1. 用时间描述引导用户（如「周三11点那场」），而不是让用户记住 S02 这样的编号
-2. 必要信息缺失时追问，不猜测后执行
-3. 权限不符时清楚说明原因
-4. 操作成功后说明下一步操作
-5. 不讨论与面试场次无关的话题，礼貌引导回正题
-6. 回复简洁，不超过12行`;
+1. 用时间描述引导，编号只作辅助
+2. 缺信息就追问，不猜测执行
+3. 权限不符说清楚
+4. 成功后给下一步
+5. 回复简洁，不超过15行
+6. 对外少说「锁定/预留」，改说「先占住/可约」
+7. 群内不主动报完整手机号和邮箱`;
+}
+
+interface HistoryTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+interface ConversationEntry {
+  turns: HistoryTurn[];
+  lastActive: number;
+}
+
+/**
+ * 按「群 + 发言人」维护最近几轮对话，用于支持"该候选人""刚才那场"这类需要
+ * 上文的追问。之前每次都是全新 [system, user]，机器人完全没有记忆，追问必须
+ * 把信息重新说一遍。只存 user/assistant 的最终文本，不存中间的工具调用过程，
+ * 避免上下文膨胀。超过 CONVERSATION_TTL_MS 没有新消息则视为话题结束，清空重来。
+ */
+const conversationHistory = new Map<string, ConversationEntry>();
+const CONVERSATION_TTL_MS = 30 * 60 * 1000;
+const MAX_HISTORY_TURNS = 6;
+
+function historyKey(actor: Actor): string {
+  return `${actor.chatId ?? "p2p"}:${actor.id}`;
+}
+
+function getHistory(actor: Actor): HistoryTurn[] {
+  const key = historyKey(actor);
+  const entry = conversationHistory.get(key);
+  if (!entry) return [];
+  if (Date.now() - entry.lastActive > CONVERSATION_TTL_MS) {
+    conversationHistory.delete(key);
+    return [];
+  }
+  return entry.turns;
+}
+
+function appendHistory(actor: Actor, userMessage: string, assistantReply: string): void {
+  const key = historyKey(actor);
+  const prior = getHistory(actor);
+  const turns = [...prior, { role: "user" as const, content: userMessage }, { role: "assistant" as const, content: assistantReply }]
+    .slice(-MAX_HISTORY_TURNS * 2);
+  conversationHistory.set(key, { turns, lastActive: Date.now() });
 }
 
 export async function runAgent(
@@ -126,13 +186,16 @@ export async function runAgent(
 
   const slots = await store.listSlots();
   const executor = new ToolExecutor(store, actor);
+  const history = getHistory(actor);
   const messages: ChatMessage[] = [
     { role: "system", content: buildSystemPrompt(actor, slots) },
+    ...history.map(h => ({ role: h.role, content: h.content })),
     { role: "user", content: userMessage }
   ];
 
-  // Agent loop：最多 5 轮工具调用
-  for (let round = 0; round < 5; round++) {
+  // Agent loop：最多 6 轮工具调用；若轮次用尽仍有工具结果，再强制要一次最终自然语言回复
+  let lastSuccessfulToolText = "";
+  for (let round = 0; round < 6; round++) {
     const res = await fetch(`${base}/chat/completions`, {
       method: "POST",
       headers: {
@@ -176,7 +239,9 @@ export async function runAgent(
 
     // 没有工具调用 → 直接回复
     if (choice.finish_reason === "stop" || !assistantMsg.tool_calls?.length) {
-      return assistantMsg.content ?? "（无回复）";
+      const reply = assistantMsg.content ?? "（无回复）";
+      appendHistory(actor, userMessage, reply);
+      return reply;
     }
 
     // 执行所有工具调用
@@ -191,6 +256,7 @@ export async function runAgent(
 
       console.info(`[agent] 调用工具 ${name}`, args);
       const result = await executor.execute(name, args);
+      if (result.ok && result.data != null) lastSuccessfulToolText = String(result.data);
 
       // 记录操作日志
       await store.appendLog({
@@ -213,5 +279,44 @@ export async function runAgent(
     }
   }
 
-  return "处理超时，请重试或换一种说法。";
+  // 工具轮次用尽：再要一次最终回复（禁止继续调工具），避免用户只看到「处理超时」
+  try {
+    const finalRes = await fetch(`${base}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          ...messages,
+          {
+            role: "user",
+            content: "请根据以上工具执行结果，用简洁中文直接告诉用户最终结果和下一步。不要再调用任何工具。"
+          }
+        ],
+        temperature: 0.2,
+        max_tokens: 1024
+      })
+    });
+    if (finalRes.ok) {
+      const finalData = await finalRes.json() as {
+        choices: Array<{ message?: { content?: string | null } }>;
+      };
+      const reply = finalData.choices[0]?.message?.content?.trim();
+      if (reply) {
+        appendHistory(actor, userMessage, reply);
+        return reply;
+      }
+    }
+  } catch (err) {
+    console.error("[agent] final reply failed:", err);
+  }
+
+  if (lastSuccessfulToolText) {
+    appendHistory(actor, userMessage, lastSuccessfulToolText);
+    return lastSuccessfulToolText;
+  }
+  return "处理步骤较多，请换一种更短的说法分步操作，或稍后重试。";
 }

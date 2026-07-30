@@ -12,9 +12,59 @@ export type SlotStatus =
 export interface Actor {
   id: string;
   name: string;
+  /**
+   * 主展示角色（兼容旧逻辑）：admin > hr > interviewer。
+   * 鉴权请用 roles / hasRole / canActAsHr。
+   */
   role: ActorRole;
+  /** 一人可同时具备多个角色，如 HR + 面试官 */
+  roles: ActorRole[];
   /** 消息来源群的 chat_id，私聊时为 undefined */
   chatId?: string;
+}
+
+export function normalizeRoles(roles?: ActorRole[], legacyRole?: ActorRole): ActorRole[] {
+  const set = new Set<ActorRole>();
+  for (const r of roles ?? []) set.add(r);
+  if (legacyRole) set.add(legacyRole);
+  if (set.size === 0) set.add("interviewer");
+  return Array.from(set);
+}
+
+export function primaryRole(roles: ActorRole[]): ActorRole {
+  if (roles.includes("admin")) return "admin";
+  if (roles.includes("hr")) return "hr";
+  return "interviewer";
+}
+
+export function actorRoles(actor: Actor): ActorRole[] {
+  return actor.roles?.length ? actor.roles : normalizeRoles(undefined, actor.role);
+}
+
+export function hasRole(actor: Actor, role: ActorRole): boolean {
+  return actorRoles(actor).includes(role);
+}
+
+export function isAdmin(actor: Actor): boolean {
+  return hasRole(actor, "admin");
+}
+
+export function canActAsHr(actor: Actor): boolean {
+  return isAdmin(actor) || hasRole(actor, "hr");
+}
+
+/** 从单角色或 roles 构造完整 Actor（本地模拟/测试入口用） */
+export function makeActor(
+  partial: Omit<Actor, "role" | "roles"> & { role?: ActorRole; roles?: ActorRole[] }
+): Actor {
+  const roles = normalizeRoles(partial.roles, partial.role);
+  return {
+    id: partial.id,
+    name: partial.name,
+    chatId: partial.chatId,
+    roles,
+    role: primaryRole(roles)
+  };
 }
 
 export interface InterviewSlot {
@@ -36,6 +86,8 @@ export interface InterviewSlot {
   calendarEventId?: string;
   /** 飞书视频会议 ID */
   meetingId?: string;
+  /** 视频会议入会链接 */
+  meetingUrl?: string;
   /** 会议室 ID */
   roomId?: string;
   /** 该场次所在的约面群 chat_id，用于定时提醒 */

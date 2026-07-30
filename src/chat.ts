@@ -1,14 +1,15 @@
 import readline from "node:readline";
 import { stdin as input, stdout as output } from "node:process";
-import type { Actor } from "./domain.js";
+import { makeActor, type Actor } from "./domain.js";
 import { InterviewAgent } from "./agent.js";
 import { JsonStore } from "./store.js";
 
 const presets: Record<string, Actor> = {
-  interviewer: { id: "interviewer-1", name: "周敏", role: "interviewer" },
-  hr: { id: "hr-1", name: "李华", role: "hr" },
-  hr2: { id: "hr-2", name: "王芳", role: "hr" },
-  admin: { id: "admin-1", name: "管理员", role: "admin" }
+  interviewer: makeActor({ id: "interviewer-1", name: "周敏", role: "interviewer" }),
+  hr: makeActor({ id: "hr-1", name: "李华", role: "hr" }),
+  hr2: makeActor({ id: "hr-2", name: "王芳", role: "hr" }),
+  both: makeActor({ id: "both-1", name: "张爽", roles: ["hr", "interviewer"] }),
+  admin: makeActor({ id: "admin-1", name: "管理员", role: "admin" })
 };
 
 let actor = presets.interviewer;
@@ -25,9 +26,9 @@ const rl = readline.createInterface({
 function printHelp(): void {
   console.log(`
 约面 Agent 本地对话
-当前身份：${actor.name}（${actor.role}）
+当前身份：${actor.name}（${actor.roles.join("+")}）
 
-切换身份：/as interviewer | /as hr | /as hr2 | /as admin
+切换身份：/as interviewer | /as hr | /as hr2 | /as both | /as admin
 查看帮助：/help
 退出：/quit 或 Ctrl+C
 
@@ -67,7 +68,7 @@ for await (const raw of rl) {
       console.log(`未知身份：${key}。可用：${Object.keys(presets).join(", ")}`);
     } else {
       actor = presets[key];
-      console.log(`已切换为 ${actor.name}（${actor.role}）`);
+      console.log(`已切换为 ${actor.name}（${actor.roles.join("+")}）`);
     }
     if (interactive) process.stdout.write(`${actor.name}> `);
     continue;

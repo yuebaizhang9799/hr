@@ -1,6 +1,7 @@
 import "dotenv/config";
 import Fastify from "fastify";
 import { z } from "zod";
+import { makeActor } from "./domain.js";
 import { InterviewAgent } from "./agent.js";
 import { startFeishu } from "./adapters/feishu.js";
 import { JsonStore } from "./store.js";
@@ -24,7 +25,11 @@ app.post("/simulate", async (request, reply) => {
   const parsed = simulateBody.safeParse(request.body);
   if (!parsed.success) return reply.status(400).send({ ok: false, error: parsed.error.flatten() });
   return agent.handle(
-    { id: parsed.data.actorId, name: parsed.data.actorName, role: parsed.data.actorRole },
+    makeActor({
+      id: parsed.data.actorId,
+      name: parsed.data.actorName,
+      role: parsed.data.actorRole
+    }),
     parsed.data.text
   );
 });

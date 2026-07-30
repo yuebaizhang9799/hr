@@ -1,6 +1,11 @@
 import * as lark from "@larksuiteoapi/node-sdk";
 import { readFile } from "node:fs/promises";
-import type { ActorRole } from "../domain.js";
+import {
+  canActAsHr,
+  normalizeRoles,
+  primaryRole,
+  type ActorRole
+} from "../domain.js";
 import { InterviewAgent } from "../agent.js";
 import { syncMembers } from "./contact.js";
 
@@ -12,7 +17,19 @@ export interface FeishuOptions {
 interface MemberConfig {
   openId: string;
   name: string;
-  role: ActorRole;
+  /** @deprecated 使用 roles；保留兼容旧 members.json */
+  role?: ActorRole;
+  roles?: ActorRole[];
+}
+
+function memberRoles(m: Pick<MemberConfig, "role" | "roles">): ActorRole[] {
+  return normalizeRoles(m.roles, m.role);
+}
+
+function formatRoles(roles: ActorRole[]): string {
+  return roles
+    .map(r => (r === "hr" ? "HR" : r === "admin" ? "管理员" : "面试官"))
+    .join(" + ");
 }
 
 /** 去除 LLM 可能输出的 Markdown 格式字符，飞书纯文本消息不支持 */
@@ -62,30 +79,31 @@ async function loadMembersTable(): Promise<Map<string, MemberConfig>> {
 
 // ── 用户角色缓存 ────────────────────────────────────────────────────────
 
-const roleCache = new Map<string, { role: ActorRole; name: string; cachedAt: number }>();
+const roleCache = new Map<string, { roles: ActorRole[]; name: string; cachedAt: number }>();
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
 async function resolveUser(
   client: lark.Client,
   openId: string
-): Promise<{ name: string; role: ActorRole }> {
+): Promise<{ name: string; roles: ActorRole[] }> {
   const cached = roleCache.get(openId);
   if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
-    return { name: cached.name, role: cached.role };
+    return { name: cached.name, roles: cached.roles };
   }
 
-  // 1. 优先查本地人员表
+  // 1. 优先查本地人员表（支持一人多角色）
   const table = await loadMembersTable();
   const member = table.get(openId);
   if (member) {
-    roleCache.set(openId, { role: member.role, name: member.name, cachedAt: Date.now() });
-    return { name: member.name, role: member.role };
+    const roles = memberRoles(member);
+    roleCache.set(openId, { roles, name: member.name, cachedAt: Date.now() });
+    return { name: member.name, roles };
   }
 
   // 2. 次优：TEST_HR_OPEN_IDS 环境变量
   const manualHrs = (process.env.TEST_HR_OPEN_IDS ?? "").split(",").filter(Boolean);
 
-  // 3. 再次：通讯录 API
+  // 3. 再次：通讯录 API（职务推断只能得到单角色）
   try {
     const res = await client.contact.user.get({
       path: { user_id: openId },
@@ -94,13 +112,14 @@ async function resolveUser(
     const user = res.data?.user;
     const name = user?.name ?? openId;
     const jobTitle = user?.job_title ?? "";
-    const role: ActorRole = manualHrs.includes(openId) || isHrTitle(jobTitle) ? "hr" : "interviewer";
-    roleCache.set(openId, { role, name, cachedAt: Date.now() });
-    console.info(`[feishu] 用户 ${name}（${openId}）职务="${jobTitle}" → 角色=${role}`);
-    return { name, role };
+    const roles: ActorRole[] =
+      manualHrs.includes(openId) || isHrTitle(jobTitle) ? ["hr"] : ["interviewer"];
+    roleCache.set(openId, { roles, name, cachedAt: Date.now() });
+    console.info(`[feishu] 用户 ${name}（${openId}）职务="${jobTitle}" → 角色=${roles.join(",")}`);
+    return { name, roles };
   } catch {
-    const role: ActorRole = manualHrs.includes(openId) ? "hr" : "interviewer";
-    return { name: openId, role };
+    const roles: ActorRole[] = manualHrs.includes(openId) ? ["hr"] : ["interviewer"];
+    return { name: openId, roles };
   }
 }
 
@@ -142,13 +161,26 @@ async function resolveGroupMembers(
     for (const m of members) {
       const oid = m.member_id;
       const config = table.get(oid);
-      const isHr = config?.role === "hr" || manualHrs.includes(oid);
-      if (isHr) {
+      const roles = config
+        ? memberRoles(config)
+        : manualHrs.includes(oid)
+          ? (["hr"] as ActorRole[])
+          : [];
+      const isHr = roles.includes("hr") || roles.includes("admin") || manualHrs.includes(oid);
+      const isInterviewer = roles.includes("interviewer") || roles.includes("admin");
+      // 一人多角色时可同时填入 HR 与面试官槽位（方便单人验收）
+      if (isHr && !hrOpenId) {
         hrOpenId = oid;
         hrName = config?.name ?? oid;
-      } else {
+      }
+      if (isInterviewer && !interviewerOpenId) {
         interviewerOpenId = oid;
         interviewerName = config?.name ?? oid;
+      }
+      // 未配置 roles 时：非 HR 默认当面试官
+      if (!config && !manualHrs.includes(oid) && !interviewerOpenId) {
+        interviewerOpenId = oid;
+        interviewerName = oid;
       }
     }
 
@@ -157,8 +189,19 @@ async function resolveGroupMembers(
       for (const m of members) {
         if (hrOpenId && interviewerOpenId) break;
         const info = await resolveUser(client, m.member_id);
-        if (info.role === "hr" && !hrOpenId) { hrOpenId = m.member_id; hrName = info.name; }
-        if (info.role === "interviewer" && !interviewerOpenId) { interviewerOpenId = m.member_id; interviewerName = info.name; }
+        if (info.roles.includes("hr") && !hrOpenId) {
+          hrOpenId = m.member_id;
+          hrName = info.name;
+        }
+        if (info.roles.includes("interviewer") && !interviewerOpenId) {
+          interviewerOpenId = m.member_id;
+          interviewerName = info.name;
+        }
+        // 双角色且群里只有自己：两边都填自己
+        if (info.roles.includes("hr") && info.roles.includes("interviewer")) {
+          if (!hrOpenId) { hrOpenId = m.member_id; hrName = info.name; }
+          if (!interviewerOpenId) { interviewerOpenId = m.member_id; interviewerName = info.name; }
+        }
       }
     }
 
@@ -175,6 +218,24 @@ async function resolveGroupMembers(
     console.warn("[feishu] 获取群成员失败:", err);
     return null;
   }
+}
+
+// ── 重复消息去重 ─────────────────────────────────────────────────────
+// 飞书事件推送是"至少一次"语义，同一条消息可能被重复投递。用 message_id
+// 做去重：见过的消息直接丢弃，不重复执行指令、不重复写审计日志。
+// 用 Map 记录见到的时间，定期清理过期条目，避免长期运行内存无限增长。
+
+const processedMessageIds = new Map<string, number>();
+const DEDUPE_TTL_MS = 10 * 60 * 1000;
+
+export function isDuplicateMessage(messageId: string): boolean {
+  const nowMs = Date.now();
+  for (const [id, seenAt] of processedMessageIds) {
+    if (nowMs - seenAt > DEDUPE_TTL_MS) processedMessageIds.delete(id);
+  }
+  if (processedMessageIds.has(messageId)) return true;
+  processedMessageIds.set(messageId, nowMs);
+  return false;
 }
 
 // ── 全局 lark client，供 reminder.ts 等模块发送主动消息 ──────────────────
@@ -210,6 +271,11 @@ export function startFeishu(options: FeishuOptions, agent: InterviewAgent): void
       const message = event.message;
       if (!message || message.message_type !== "text") return;
 
+      if (message.message_id && isDuplicateMessage(message.message_id)) {
+        console.info(`[feishu] 重复消息 ${message.message_id}，已忽略`);
+        return;
+      }
+
       const openId: string = event.sender?.sender_id?.open_id;
       if (!openId) return;
 
@@ -217,32 +283,19 @@ export function startFeishu(options: FeishuOptions, agent: InterviewAgent): void
       const chatType: string = message.chat_type; // "p2p" | "group"
       const text = cleanText(message.content);
 
-      // 解析发言者身份
-      let actorName: string;
-      let actorRole: ActorRole;
-
+      // 始终以人员表/通讯录解析完整 roles，避免群缓存把双角色压成单角色
       if (chatType === "group") {
-        // 群聊：优先从群成员缓存中获取准确角色
-        const gm = await resolveGroupMembers(client, chatId);
-        if (gm && openId === gm.hrOpenId) {
-          actorName = gm.hrName;
-          actorRole = "hr";
-        } else if (gm && openId === gm.interviewerOpenId) {
-          actorName = gm.interviewerName;
-          actorRole = "interviewer";
-        } else {
-          const info = await resolveUser(client, openId);
-          actorName = info.name;
-          actorRole = info.role;
-        }
-      } else {
-        // 私聊（p2p）
-        const info = await resolveUser(client, openId);
-        actorName = info.name;
-        actorRole = info.role;
+        // 预热群成员缓存（失败不影响发言人角色）
+        void resolveGroupMembers(client, chatId);
       }
-
-      const actor = { id: openId, name: actorName, role: actorRole, chatId };
+      const info = await resolveUser(client, openId);
+      const actor = {
+        id: openId,
+        name: info.name,
+        roles: info.roles,
+        role: primaryRole(info.roles),
+        chatId
+      };
 
       // 身份查询指令（调试用）
       if (/我是谁|whoami|身份|open.?id/i.test(text)) {
@@ -250,7 +303,7 @@ export function startFeishu(options: FeishuOptions, agent: InterviewAgent): void
           path: { message_id: message.message_id },
           data: {
             content: JSON.stringify({
-              text: `姓名：${actor.name}\nopen_id：${openId}\nchat_id：${chatId}\n当前角色：${actor.role}\n消息类型：${chatType}`
+              text: `姓名：${actor.name}\nopen_id：${openId}\nchat_id：${chatId}\n角色：${formatRoles(actor.roles)}\n消息类型：${chatType}`
             }),
             msg_type: "text"
           }
@@ -259,7 +312,7 @@ export function startFeishu(options: FeishuOptions, agent: InterviewAgent): void
       }
 
       // 群成员缓存刷新指令
-      if (/刷新群成员|refresh members/i.test(text) && actorRole === "hr") {
+      if (/刷新群成员|refresh members/i.test(text) && canActAsHr(actor)) {
         groupCache.delete(chatId);
         await client.im.message.reply({
           path: { message_id: message.message_id },
@@ -269,7 +322,7 @@ export function startFeishu(options: FeishuOptions, agent: InterviewAgent): void
       }
 
       // 同步通讯录成员指令（HR 或 admin）
-      if (/同步成员|sync members/i.test(text) && (actorRole === "hr" || actorRole === "admin")) {
+      if (/同步成员|sync members/i.test(text) && canActAsHr(actor)) {
         try {
           const deptMatch = text.match(/同步成员\s*(.+)/);
           const deptName = deptMatch?.[1]?.trim() || undefined;
@@ -278,7 +331,10 @@ export function startFeishu(options: FeishuOptions, agent: InterviewAgent): void
           membersTable = null;
           roleCache.clear();
           groupCache.clear();
-          const lines = result.members.slice(0, 10).map(m => `${m.name}（${m.jobTitle ?? "无职务"}）→ ${m.role === "hr" ? "HR" : "面试官"}`);
+          const lines = result.members.slice(0, 10).map(m => {
+            const roles = memberRoles(m);
+            return `${m.name}（${m.jobTitle ?? "无职务"}）→ ${formatRoles(roles)}`;
+          });
           await client.im.message.reply({
             path: { message_id: message.message_id },
             data: {

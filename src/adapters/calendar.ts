@@ -43,7 +43,13 @@ async function calGet<T>(path: string, params?: Record<string, string>): Promise
   const url = new URL(`${BASE}${path}`);
   if (params) Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
   const res = await fetch(url.toString(), { headers: { Authorization: `Bearer ${token}` } });
-  const data = await res.json() as { code: number; msg: string; data: T };
+  const text = await res.text();
+  let data: { code: number; msg: string; data: T };
+  try {
+    data = JSON.parse(text) as { code: number; msg: string; data: T };
+  } catch {
+    throw new Error(`[cal] GET ${path} 返回非JSON: ${text.slice(0, 200)}`);
+  }
   if (data.code !== 0) throw new Error(`[cal] GET ${path} 失败: ${data.msg} (code=${data.code})`);
   return data.data;
 }
@@ -55,7 +61,13 @@ async function calPost<T>(path: string, body: unknown, method = "POST"): Promise
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const data = await res.json() as { code: number; msg: string; data: T };
+  const text = await res.text();
+  let data: { code: number; msg: string; data: T };
+  try {
+    data = JSON.parse(text) as { code: number; msg: string; data: T };
+  } catch {
+    throw new Error(`[cal] ${method} ${path} 返回非JSON: ${text.slice(0, 200)}`);
+  }
   if (data.code !== 0) throw new Error(`[cal] ${method} ${path} 失败: ${data.msg} (code=${data.code})`);
   return data.data;
 }
@@ -173,31 +185,42 @@ export interface MeetingInfo {
   password?: string;
 }
 
-/** 预约飞书视频会议 */
+/** 预约飞书视频会议
+ *
+ * 正确接口是 POST /vc/v1/reserves/apply（不是 /vc/v1/reserves）。
+ * 使用 tenant_access_token 时必须传 owner_id（会议归属人 open_id）。
+ */
 export async function createMeeting(
   topic: string,
   startTime: string,
   endTime: string,
   hostOpenId: string
 ): Promise<MeetingInfo> {
+  const endSec = String(Math.floor(new Date(endTime).getTime() / 1000));
   const data = await calPost<{
     reserve?: {
-      id: string;
-      join_url: string;
-      reserve_correction_check_info?: { password?: string };
+      id?: string;
+      url?: string;
+      join_url?: string;
+      password?: string;
+      meeting_no?: string;
     };
-  }>("/vc/v1/reserves", {
-    end_time: String(Math.floor(new Date(endTime).getTime() / 1000)),
+  }>("/vc/v1/reserves/apply?user_id_type=open_id", {
+    end_time: endSec,
+    owner_id: hostOpenId,
     meeting_settings: {
       topic,
-      host_user: { id: hostOpenId, user_type: 1 },
       join_meeting_permission: "anyone_can_join",
     },
   });
-  const reserve = data.reserve!;
+  const reserve = data.reserve;
+  if (!reserve?.id) throw new Error("视频会议接口未返回 reserve.id");
+  const joinUrl = reserve.url ?? reserve.join_url;
+  if (!joinUrl) throw new Error("视频会议接口未返回入会链接");
   return {
     meetingId: reserve.id,
-    joinUrl: reserve.join_url,
+    joinUrl,
+    password: reserve.password,
   };
 }
 
