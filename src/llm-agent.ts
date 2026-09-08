@@ -178,7 +178,7 @@ export async function runAgent(
 ): Promise<string> {
   const base = process.env.AI_API_BASE;
   const key = process.env.AI_API_KEY;
-  const model = process.env.AI_MODEL ?? "deepseek-chat";
+  const model = process.env.AI_MODEL ?? "gemini-3.5-flash";
 
   if (!base || !key) {
     return "LLM 未配置，请检查 AI_API_BASE 和 AI_API_KEY 环境变量。";

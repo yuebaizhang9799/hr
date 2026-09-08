@@ -38,7 +38,7 @@ const SYSTEM_PROMPT = `你是招聘约面 Agent 的意图解析器。用户是�
 export async function parseLLM(rawText: string): Promise<AgentCommand | null> {
   const base = process.env.AI_API_BASE;
   const key = process.env.AI_API_KEY;
-  const model = process.env.AI_MODEL ?? "cd-s-4-6";
+  const model = process.env.AI_MODEL ?? "gemini-3.5-flash";
 
   if (!base || !key) return null;
 
@@ -58,7 +58,9 @@ export async function parseLLM(rawText: string): Promise<AgentCommand | null> {
           { role: "user", content: text }
         ],
         temperature: 0,
-        max_tokens: 256
+        // 推理型模型（如 gemini-3.5-flash）会先花掉数百 token 思考，再输出正文。
+        // 预算给小了会在思考阶段就被 finish_reason=length 截断，只吐出半截乱码。
+        max_tokens: 2048
       })
     });
 
